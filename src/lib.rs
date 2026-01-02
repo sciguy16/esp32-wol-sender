@@ -6,15 +6,22 @@
 )]
 #![expect(clippy::large_stack_frames)]
 
-use core::net::Ipv6Addr;
+use core::{
+    net::Ipv4Addr,
+    sync::atomic::{AtomicI32, Ordering},
+};
 use embassy_executor::Spawner;
 use embassy_net::{
-    Ipv6Address, Ipv6Cidr,
+    DhcpConfig,
     udp::{PacketMetadata, UdpSocket},
 };
 use embassy_time::{Duration, Timer};
 use esp_backtrace as _;
-use esp_hal::{clock::CpuClock, timer::timg::TimerGroup};
+pub use esp_hal::gpio::Level;
+use esp_hal::{
+    clock::CpuClock, gpio::Output, rng::Rng, rtc_cntl::Rtc,
+    timer::timg::TimerGroup,
+};
 use esp_radio::{Controller as WifiController, wifi::WifiDevice};
 use log::{error, info};
 
@@ -36,11 +43,15 @@ include!("../wifi_creds.rs");
 
 const LOCAL_PORT: u16 = 2000;
 const WOL_PORT: u16 = 9;
-const ALL_NODES: Ipv6Addr =
-    Ipv6Addr::new(0xff02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0001);
 
 const WOL_LEN: usize = 6 + 6 * 16;
 const WOL_PREFIX: [u8; 6] = [0xff; 6];
+
+static LED_MODE: AtomicI32 = AtomicI32::new(0);
+const LED_MODE_ON: i32 = 0;
+const LED_MODE_FAST_BLINK: i32 = 1;
+const LED_MODE_SLOW_BLINK: i32 = 2;
+const LED_MODE_OFF: i32 = 3;
 
 pub async fn main(spawner: Spawner) -> ! {
     // generator version: 1.1.0
@@ -52,8 +63,18 @@ pub async fn main(spawner: Spawner) -> ! {
 
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 98768);
 
+    let mut rtc = Rtc::new(peripherals.LPWR);
+
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0);
+
+    let led = Output::new(
+        peripherals.GPIO22,
+        Level::Low,
+        esp_hal::gpio::OutputConfig::default(),
+    );
+    spawner.spawn(led_task(led)).ok();
+    LED_MODE.store(LED_MODE_ON, Ordering::Relaxed);
 
     info!("Embassy initialized!");
 
@@ -66,19 +87,17 @@ pub async fn main(spawner: Spawner) -> ! {
         esp_radio::wifi::new(radio_init, peripherals.WIFI, Default::default())
             .expect("Failed to initialise Wi-Fi controller");
 
-    let net_conf =
-        embassy_net::Config::ipv6_static(embassy_net::StaticConfigV6 {
-            address: Ipv6Cidr::new(IP6_ADDR, IP6_PREFIXLEN),
-            gateway: IP6_GATEWAY,
-            dns_servers: Default::default(),
-        });
+    let net_conf = embassy_net::Config::dhcpv4(DhcpConfig::default());
 
-    let seed = 1234; // very random, very secure seed
+    let rng = Rng::new();
+    let seed = u64::from(rng.random()) << 32 | u64::from(rng.random());
+
+    LED_MODE.store(LED_MODE_FAST_BLINK, Ordering::Relaxed);
 
     // Init network stack
-    log::info!("init network stack");
+    info!("init network stack");
     let (stack, runner) = make_static!(
-        (embassy_net::Stack, embassy_net::Runner<WifiDevice>), //<esp_radio::wifi::WifiDevice<WifiStaDevice>>,
+        (embassy_net::Stack, embassy_net::Runner<WifiDevice>),
         embassy_net::new(
             wifi_interface.sta,
             net_conf,
@@ -89,11 +108,29 @@ pub async fn main(spawner: Spawner) -> ! {
             seed
         )
     );
-
-    log::info!("spawn tasks");
+    log::info!("spawn net management tasks");
 
     spawner.spawn(wifi::connection(wifi_controller)).ok();
     spawner.spawn(wifi::net_task(runner)).ok();
+
+    info!("Waiting for link up...");
+    loop {
+        if stack.is_link_up() {
+            break;
+        }
+        Timer::after(Duration::from_millis(500)).await;
+    }
+
+    info!("Waiting to get IP address...");
+    loop {
+        if let Some(config) = stack.config_v4() {
+            info!("Got IP: {}", config.address);
+            break;
+        }
+        Timer::after(Duration::from_millis(500)).await;
+    }
+
+    LED_MODE.store(LED_MODE_SLOW_BLINK, Ordering::Relaxed);
 
     let mut wol_packet = [0; WOL_LEN];
     wol_packet
@@ -104,15 +141,15 @@ pub async fn main(spawner: Spawner) -> ! {
         chunk.copy_from_slice(&TARGET_MAC);
     }
 
-    //TODO send several WoL packets and then go into deep sleep mode.
-    // Wake from deep sleep on gpio interrupt
+    // Send several WoL packets and then go into deep sleep mode.
+    // TODO Wake from deep sleep on gpio interrupt
 
     let mut tx_buf = [0; 1024];
     let mut rx_buf = [0; 1024];
     let mut rx_meta = [PacketMetadata::EMPTY; 5];
     let mut tx_meta = [PacketMetadata::EMPTY; 5];
-    loop {
-        info!("Hello world!");
+    for idx in 0..10 {
+        info!("Sending WoL packet {idx}...");
         Timer::after(Duration::from_secs(1)).await;
 
         let mut sock = UdpSocket::new(
@@ -122,12 +159,48 @@ pub async fn main(spawner: Spawner) -> ! {
             &mut tx_meta,
             &mut tx_buf,
         );
-        sock.bind((IP6_ADDR, LOCAL_PORT))
+        sock.bind((Ipv4Addr::UNSPECIFIED, LOCAL_PORT))
             .expect("Failed to bind socket");
 
-        if let Err(err) = sock.send_to(&wol_packet, (ALL_NODES, WOL_PORT)).await
+        if let Err(err) = sock
+            .send_to(&wol_packet, (Ipv4Addr::BROADCAST, WOL_PORT))
+            .await
         {
             error!("Error: {err:?}");
         }
+        sock.flush().await;
+    }
+
+    info!("WoL done! Entering sleep mode");
+    LED_MODE.store(LED_MODE_OFF, Ordering::Relaxed);
+    Timer::after(Duration::from_secs(1)).await;
+    rtc.sleep_deep(&[]);
+}
+
+#[embassy_executor::task]
+pub async fn led_task(mut led: Output<'static>) {
+    log::info!("Start led_task");
+
+    loop {
+        let mode = LED_MODE.load(Ordering::Relaxed);
+        let mut sleep_time_ms = 200;
+        match mode {
+            LED_MODE_ON => {
+                led.set_high();
+            }
+            LED_MODE_FAST_BLINK => {
+                led.toggle();
+                sleep_time_ms = 100;
+            }
+            LED_MODE_SLOW_BLINK => {
+                led.toggle();
+                sleep_time_ms = 300;
+            }
+            LED_MODE_OFF | _ => {
+                led.set_low();
+            }
+        }
+
+        Timer::after(Duration::from_millis(sleep_time_ms)).await;
     }
 }

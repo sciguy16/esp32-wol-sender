@@ -1,6 +1,3 @@
 const WIFI_SSID: &str = "";
 const WIFI_PSK: &str = "";
-const IP6_ADDR: [u16; 8] = [];
-const IP6_PREFIXLEN: u8 = 64;
-const IP6_GATEWAY: Option<[u16; 8]> = None;
 const TARGET_MAC: [u8; 6] = [0; 6];

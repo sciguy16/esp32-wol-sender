@@ -23,6 +23,7 @@ esp-bootloader-esp-idf = { version = "0.4.0", features = ["esp32", "log-04"] }
 log                    = "0.4.27"
 
 embassy-net = { version = "0.7.1", features = [
+  "dhcpv4",
   "proto-ipv6",
   "log",
   "medium-ethernet",
