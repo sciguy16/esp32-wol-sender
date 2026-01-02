@@ -184,6 +184,7 @@ pub async fn led_task(mut led: Output<'static>) {
     loop {
         let mode = LED_MODE.load(Ordering::Relaxed);
         let mut sleep_time_ms = 200;
+        #[expect(clippy::wildcard_in_or_patterns)]
         match mode {
             LED_MODE_ON => {
                 led.set_high();
